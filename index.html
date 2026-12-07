@@ -1426,6 +1426,13 @@
         <input type="number" id="nilai-isi-semua-value" min="0" max="100" placeholder="Nilai" style="width:80px;padding:6px 8px;font-family:var(--font-mono);text-align:center;">
         <button type="button" class="btn ghost sm" onclick="isiSemuaNilaiSama()">Isi Semua Sama</button>
       </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">
+        <button type="button" class="btn ghost sm" onclick="downloadTemplateNilai()">&#11015; Unduh Format Excel</button>
+        <button type="button" class="btn ghost sm" onclick="document.getElementById('import-nilai-file').click()">&#11014; Import dari Excel</button>
+        <input type="file" id="import-nilai-file" accept=".xlsx,.xls,.csv" style="display:none;" onchange="importNilaiExcel(event)">
+      </div>
+      <p class="helptext" style="margin:0 0 8px;">Pilih Kelas &amp; Mapel dulu &rarr; Unduh Format (nama siswa sudah terisi) &rarr; isi kolom Nilai di Excel &rarr; Import. Nilai akan terisi di daftar di bawah; klik <b>Simpan Semua Nilai</b> untuk menyimpan.</p>
+      <div id="nilai-import-report" style="display:none;font-size:12px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin-bottom:8px;max-height:140px;overflow-y:auto;"></div>
       <div id="nilai-siswa-list" style="max-height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:6px 12px;"></div>
     </div>
     <div class="modal-actions">
@@ -2817,7 +2824,172 @@ function isiSemuaNilaiSama(){
   inputs.forEach(inp => { inp.value = num; });
   showToast('Nilai '+num+' diterapkan ke '+inputs.length+' siswa. Anda masih bisa mengubah nilai siswa tertentu sebelum menyimpan.', 'ok');
 }
+/* ---- Import / Unduh Format Nilai (Excel) ----
+ * Alur: guru memilih Kelas & Mapel di modal -> Unduh Format (nama siswa kelas
+ * itu sudah terisi) -> isi kolom Nilai -> Import. Import HANYA mengisi kotak
+ * nilai di modal (belum menyimpan apa pun). Penyimpanan tetap lewat tombol
+ * "Simpan Semua Nilai" -> saveNilaiSesi(), jalur yang sama dengan input manual,
+ * sehingga validasi, penyimpanan lokal & sinkron cloud-nya identik. */
+function normNamaImport_(v){
+  return String(v == null ? '' : v).normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+function normNisnImport_(v){
+  return String(v == null ? '' : v).replace(/[^0-9a-z]/gi, '').replace(/^0+/, '').toLowerCase();
+}
+function downloadTemplateNilai(){
+  const kelasId = document.getElementById('nilai-kelas').value;
+  const mapelId = document.getElementById('nilai-mapel').value;
+  if(!kelasId || !mapelId){ showToast('Pilih Kelas dan Mata Pelajaran terlebih dahulu.', 'err'); return; }
+  const list = siswaList.filter(s => s.kelasId === kelasId).sort((a,b) => a.nama.localeCompare(b.nama));
+  if(!list.length){ showToast('Belum ada siswa di kelas ini, format belum bisa dibuat.', 'err'); return; }
+  const aoa = [['No', 'NISN', 'Nama Siswa', 'Nilai']];
+  list.forEach((s, i) => aoa.push([i+1, String(s.nisn || ''), s.nama, '']));
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [{wch:5}, {wch:16}, {wch:38}, {wch:10}];
+  const info = XLSX.utils.aoa_to_sheet([
+    ['Kelas', kelasNama(kelasId)],
+    ['Mata Pelajaran', mapelNama(mapelId)],
+    [],
+    ['PETUNJUK'],
+    ['1. Isi kolom "Nilai" di sheet "Nilai" dengan angka 0-100 (boleh desimal).'],
+    ['2. Jangan mengubah judul kolom maupun nama siswa. Urutan baris boleh diubah.'],
+    ['3. Kosongkan nilai bila siswa tidak ikut; siswa tersebut tidak akan disimpan.'],
+    ['4. Di aplikasi: Nilai > Sesi Penilaian Baru > pilih Kelas & Mapel yang sama > Import dari Excel > Simpan Semua Nilai.']
+  ]);
+  info['!cols'] = [{wch:16}, {wch:50}];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Nilai');
+  XLSX.utils.book_append_sheet(wb, info, 'Info');
+  const aman = t => String(t).replace(/[\\\/:*?"<>|]/g, '-').replace(/\s+/g, '_');
+  XLSX.writeFile(wb, 'Format_Nilai_' + aman(kelasNama(kelasId)) + '_' + aman(mapelNama(mapelId)) + '.xlsx');
+  showToast('Format diunduh: ' + list.length + ' siswa. Isi kolom Nilai lalu Import.', 'ok');
+}
+async function importNilaiExcel(event){
+  const file = event.target.files[0];
+  if(!file) return;
+  try{
+    const kelasId = document.getElementById('nilai-kelas').value;
+    const mapelId = document.getElementById('nilai-mapel').value;
+    if(!kelasId || !mapelId){ showToast('Pilih Kelas dan Mata Pelajaran terlebih dahulu.', 'err'); return; }
+    const siswaKelas = siswaList.filter(s => s.kelasId === kelasId);
+    if(!siswaKelas.length){ showToast('Belum ada siswa di kelas ini.', 'err'); return; }
+
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, {type:'array'});
+
+    // Peringatan bila file dibuat untuk kelas/mapel yang berbeda dari yang sedang dipilih
+    const infoWs = wb.Sheets['Info'];
+    if(infoWs && infoWs.B1 && infoWs.B1.v){
+      const kelasFile = String(infoWs.B1.v).trim();
+      const mapelFile = (infoWs.B2 && infoWs.B2.v) ? String(infoWs.B2.v).trim() : '';
+      const bedaKelas = kelasFile.toLowerCase() !== kelasNama(kelasId).toLowerCase();
+      const bedaMapel = mapelFile && mapelFile.toLowerCase() !== mapelNama(mapelId).toLowerCase();
+      if(bedaKelas || bedaMapel){
+        const ok = confirm('File ini dibuat untuk "' + kelasFile + (mapelFile ? ' / ' + mapelFile : '') + '", sedangkan yang dipilih sekarang "' + kelasNama(kelasId) + ' / ' + mapelNama(mapelId) + '".\n\nNama siswa yang tidak cocok akan dilewati. Tetap lanjutkan?');
+        if(!ok) return;
+      }
+    }
+
+    const ws = wb.Sheets['Nilai'] || wb.Sheets[wb.SheetNames[0]];
+    const grid = XLSX.utils.sheet_to_json(ws, {header:1, defval:'', raw:true});
+
+    // Cari baris judul (kolom "Nama..." dan "Nilai"), toleran terhadap urutan kolom
+    let hdr = -1, cNama = -1, cNisn = -1, cNilai = -1;
+    for(let r = 0; r < Math.min(grid.length, 15); r++){
+      const cells = (grid[r] || []).map(c => String(c == null ? '' : c).trim().toLowerCase());
+      const iNama = cells.findIndex(c => c.indexOf('nama') !== -1);
+      const iNilai = cells.findIndex(c => c.indexOf('nilai') === 0);
+      if(iNama !== -1 && iNilai !== -1){
+        hdr = r; cNama = iNama; cNilai = iNilai;
+        cNisn = cells.findIndex(c => c.indexOf('nisn') !== -1);
+        break;
+      }
+    }
+    if(hdr === -1){ showToast('Format file tidak dikenali. Gunakan file dari tombol "Unduh Format Excel" (kolom Nama Siswa & Nilai).', 'err'); return; }
+
+    const byName = new Map(), byNisn = new Map();
+    siswaKelas.forEach(s => {
+      const kn = normNamaImport_(s.nama);
+      if(!byName.has(kn)) byName.set(kn, []);
+      byName.get(kn).push(s);
+      const nn = normNisnImport_(s.nisn);
+      if(nn){ if(!byNisn.has(nn)) byNisn.set(nn, []); byNisn.get(nn).push(s); }
+    });
+
+    const terisi = new Map();            // siswaId -> nilai
+    const tidakCocok = [], tidakValid = [], duplikat = [];
+    for(let r = hdr + 1; r < grid.length; r++){
+      const row = grid[r] || [];
+      const namaRaw = String(row[cNama] == null ? '' : row[cNama]).trim();
+      const nilaiRaw = row[cNilai];
+      const nilaiStr = String(nilaiRaw == null ? '' : nilaiRaw).trim();
+      if(nilaiStr === '') continue;                 // nilai kosong = lewati (tidak ikut)
+      const noBaris = r + 1;                        // nomor baris di Excel
+
+      // 1) cocokkan siswa: nama (utama), NISN (pembeda nama ganda / cadangan)
+      let siswa = null, alasan = '';
+      const nisnRow = cNisn !== -1 ? normNisnImport_(row[cNisn]) : '';
+      const cands = byName.get(normNamaImport_(namaRaw)) || [];
+      if(cands.length === 1){
+        siswa = cands[0];
+      }else if(cands.length > 1){
+        const hit = nisnRow ? cands.filter(s => normNisnImport_(s.nisn) === nisnRow) : [];
+        if(hit.length === 1) siswa = hit[0]; else alasan = 'ada nama ganda di kelas ini';
+      }else if(nisnRow && byNisn.has(nisnRow) && byNisn.get(nisnRow).length === 1){
+        siswa = byNisn.get(nisnRow)[0];
+      }else{
+        alasan = 'nama tidak ditemukan di kelas ini';
+      }
+      if(!siswa){ tidakCocok.push('Baris ' + noBaris + ': ' + (namaRaw || '(tanpa nama)') + ' — ' + alasan); continue; }
+
+      // 2) validasi nilai (0-100, boleh desimal, koma/titik)
+      let num;
+      if(typeof nilaiRaw === 'number'){ num = nilaiRaw; }
+      else{
+        const t = nilaiStr.replace(',', '.');
+        num = /^\d+(\.\d+)?$/.test(t) ? Number(t) : NaN;
+      }
+      if(!isFinite(num) || num < 0 || num > 100){
+        tidakValid.push('Baris ' + noBaris + ': ' + siswa.nama + ' — nilai "' + nilaiStr + '" tidak valid (harus angka 0-100)');
+        continue;
+      }
+      num = Math.round(num * 100) / 100;
+      if(terisi.has(siswa.id)) duplikat.push('Baris ' + noBaris + ': ' + siswa.nama + ' muncul lebih dari sekali (dipakai nilai terakhir)');
+      terisi.set(siswa.id, num);
+    }
+
+    // Isi kotak nilai di modal (BELUM disimpan)
+    let ditimpa = 0;
+    terisi.forEach((val, id) => {
+      const inp = document.querySelector('#nilai-siswa-list input[data-siswa-id="' + id + '"]');
+      if(!inp) return;
+      if(inp.value !== '' && Number(inp.value) !== val) ditimpa++;
+      inp.value = val;
+    });
+
+    // Laporan
+    const rep = document.getElementById('nilai-import-report');
+    const potong = arr => arr.slice(0, 15).map(t => '<div>• ' + escapeHtml(t) + '</div>').join('') + (arr.length > 15 ? '<div>… dan ' + (arr.length - 15) + ' lainnya</div>' : '');
+    let html = '<div><b>' + terisi.size + ' nilai terisi</b> dari file' + (ditimpa ? ' (' + ditimpa + ' menimpa isian sebelumnya)' : '') + '. Periksa, lalu klik <b>Simpan Semua Nilai</b>.</div>';
+    if(tidakCocok.length) html += '<div style="margin-top:6px;color:var(--danger,#b3261e);"><b>' + tidakCocok.length + ' baris dilewati (siswa tidak cocok):</b></div>' + potong(tidakCocok);
+    if(tidakValid.length) html += '<div style="margin-top:6px;color:var(--danger,#b3261e);"><b>' + tidakValid.length + ' baris dilewati (nilai tidak valid):</b></div>' + potong(tidakValid);
+    if(duplikat.length) html += '<div style="margin-top:6px;"><b>Peringatan:</b></div>' + potong(duplikat);
+    rep.innerHTML = html;
+    rep.style.display = 'block';
+
+    const adaMasalah = tidakCocok.length + tidakValid.length > 0;
+    if(terisi.size === 0) showToast('Tidak ada nilai yang bisa diimpor. Lihat rincian di bawah tombol.', 'err');
+    else showToast(terisi.size + ' nilai terisi' + (adaMasalah ? ' (ada baris yang dilewati, lihat rincian)' : '') + '. Klik Simpan Semua Nilai untuk menyimpan.', adaMasalah ? 'err' : 'ok');
+  }catch(err){
+    console.error(err);
+    showToast('Gagal membaca file Excel. Pastikan memakai file dari "Unduh Format Excel".', 'err');
+  }finally{
+    event.target.value = '';
+  }
+}
 function renderNilaiSiswaRows(){
+  const repEl = document.getElementById('nilai-import-report');
+  if(repEl){ repEl.style.display = 'none'; repEl.innerHTML = ''; }
   const kelasId = document.getElementById('nilai-kelas').value;
   const wrap = document.getElementById('nilai-siswa-list');
   const list = siswaList.filter(s => s.kelasId === kelasId).sort((a,b) => a.nama.localeCompare(b.nama));
