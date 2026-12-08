@@ -950,7 +950,7 @@
           <div class="row" style="margin-bottom:14px;">
             <div class="col"><label class="f-label">Kelas</label><select id="rekap-kelas" onchange="renderRekapNilai()"></select></div>
             <div class="col"><label class="f-label">Mata Pelajaran</label><select id="rekap-mapel" onchange="renderRekapNilai()"></select></div>
-            <div class="col" style="display:flex;align-items:flex-end;gap:8px;"><button class="btn ghost sm" onclick="exportRekapExcel()">Export Excel</button><button class="btn ghost sm" onclick="cetakRekapNilai()">&#128424; Cetak</button></div>
+            <div class="col" style="display:flex;align-items:flex-end;gap:8px;"><button class="btn ghost sm" onclick="exportRekapExcel()">Export Excel</button><button class="btn ghost sm" onclick="exportNilaiLengkapExcel()" title="Satu file Excel, tiap kelas satu sheet, lengkap per Tugas/PH/PAS (sesuai Mata Pelajaran yang dipilih)">Export Lengkap (Semua Kelas)</button><button class="btn ghost sm" onclick="cetakRekapNilai()">&#128424; Cetak</button></div>
           </div>
           <table>
             <thead><tr><th class="num">No.</th><th>Nama Siswa</th><th class="num">Tugas</th><th class="num">UH</th><th class="num">PTS</th><th class="num">PAS</th><th class="num">Nilai Akhir</th><th>Predikat</th><th>Remedial/Pengayaan</th></tr></thead>
@@ -3204,6 +3204,126 @@ function exportRekapExcel(){
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Rekap Nilai');
   XLSX.writeFile(wb, 'Rekap_Nilai_'+kelasNama(kelasId)+'_'+mapelNama(mapelId)+'.xlsx');
+}
+/* Export Excel lengkap: 1 file, tiap KELAS = 1 sheet.
+ * Kolom: No | Nama | TUGAS (per sesi + rata-rata) | PH (per sesi + rata-rata) | PAS
+ * "PH" = komponen "UH" (Ulangan Harian) di aplikasi. PTS tidak diikutkan.
+ * Jumlah kolom Tugas/PH mengikuti sesi penilaian yang benar-benar ada pada kelas tsb. */
+function exportNilaiLengkapExcel(){
+  const mapelId = document.getElementById('rekap-mapel').value;
+  if(!mapelId){ showToast('Pilih Mata Pelajaran dulu pada kotak "Mata Pelajaran".', 'err'); return; }
+  const cmp = (a,b) => a.nama.localeCompare(b.nama);
+  const tglIndo = t => { const p = String(t||'').split('-'); return p.length === 3 ? p[2]+'/'+p[1]+'/'+p[0] : String(t||''); };
+  const rataStr = (arr) => { const v = arr.filter(x => typeof x === 'number'); return v.length ? v.reduce((a,b) => a+b, 0)/v.length : null; };
+  const wb = XLSX.utils.book_new();
+  const dipakai = new Set();
+  let jumlahSheet = 0;
+
+  [...kelasList].sort(cmp).forEach(k => {
+    const siswa = siswaList.filter(s => s.kelasId === k.id).sort(cmp);
+    const nilaiKelas = nilaiList.filter(n => n.kelasId === k.id && n.mapelId === mapelId);
+    if(!siswa.length || !nilaiKelas.length) return;
+
+    // daftar sesi per komponen, urut tanggal
+    const sesiDari = komp => {
+      const m = new Map();
+      nilaiKelas.filter(n => n.komponen === komp).forEach(n => {
+        const key = n.namaPenilaian + '|' + n.tanggal;
+        if(!m.has(key)) m.set(key, {key, nama:n.namaPenilaian, tanggal:n.tanggal});
+      });
+      return [...m.values()].sort((a,b) => String(a.tanggal).localeCompare(String(b.tanggal)) || String(a.nama).localeCompare(String(b.nama), undefined, {numeric:true}));
+    };
+    const sesiTugas = sesiDari('Tugas');
+    const sesiPH = sesiDari('UH');
+
+    // peta nilai: siswaId|komponen|key -> nilai
+    const peta = new Map();
+    nilaiKelas.forEach(n => peta.set(n.siswaId+'|'+n.komponen+'|'+n.namaPenilaian+'|'+n.tanggal, n.nilai));
+    const ambil = (sid, komp, s) => { const v = peta.get(sid+'|'+komp+'|'+s.key); return (typeof v === 'number') ? v : null; };
+
+    // susun kolom
+    const nT = sesiTugas.length, nP = sesiPH.length;
+    const cT0 = 2;                                   // kolom pertama Tugas (indeks 0-based)
+    const cTavg = nT ? cT0 + nT : -1;
+    const cP0 = cT0 + (nT ? nT + 1 : 1);
+    const cPavg = nP ? cP0 + nP : -1;
+    const cPAS = cP0 + (nP ? nP + 1 : 1);
+    const totalKol = cPAS + 1;
+
+    const R_TITLE = 0, R_GRP = 1, R_NAMA = 2, R_TGL = 3, R_DATA = 4;
+    const aoa = [];
+    const baris = () => new Array(totalKol).fill(null);
+    const r0 = baris(); r0[0] = 'Rekap Nilai - Kelas ' + k.nama + ' - ' + mapelNama(mapelId); aoa.push(r0);
+    const r1 = baris(); r1[0] = 'No'; r1[1] = 'Nama';
+    r1[cT0] = 'TUGAS'; r1[cP0] = 'PH'; r1[cPAS] = 'PAS'; aoa.push(r1);
+    const r2 = baris(), r3 = baris();
+    sesiTugas.forEach((s,i) => { r2[cT0+i] = s.nama; r3[cT0+i] = tglIndo(s.tanggal); });
+    if(nT) r2[cTavg] = 'Rata-rata';
+    sesiPH.forEach((s,i) => { r2[cP0+i] = s.nama; r3[cP0+i] = tglIndo(s.tanggal); });
+    if(nP) r2[cPavg] = 'Rata-rata';
+    aoa.push(r2); aoa.push(r3);
+
+    const rataBaris = []; // simpan nilai rata-rata untuk cached value rumus
+    siswa.forEach((s, idx) => {
+      const r = baris(); r[0] = idx + 1; r[1] = s.nama;
+      const vT = sesiTugas.map(x => ambil(s.id, 'Tugas', x));
+      const vP = sesiPH.map(x => ambil(s.id, 'UH', x));
+      vT.forEach((v,i) => r[cT0+i] = v);
+      vP.forEach((v,i) => r[cP0+i] = v);
+      r[cPAS] = komponenAvg(s.id, k.id, mapelId, 'PAS');
+      rataBaris.push({t: rataStr(vT), p: rataStr(vP)});
+      aoa.push(r);
+    });
+
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const kol = c => XLSX.utils.encode_col(c);
+    // rumus rata-rata (hidup: ikut berubah jika nilai diedit di Excel)
+    siswa.forEach((s, idx) => {
+      const rr = R_DATA + idx + 1; // nomor baris Excel (1-based)
+      if(nT){
+        const v = rataBaris[idx].t;
+        ws[kol(cTavg)+rr] = {t:'n', f:'IFERROR(AVERAGE('+kol(cT0)+rr+':'+kol(cT0+nT-1)+rr+'),"")', v: v === null ? '' : v, z:'0.0'};
+        if(v === null) ws[kol(cTavg)+rr].t = 's';
+      }
+      if(nP){
+        const v = rataBaris[idx].p;
+        ws[kol(cPavg)+rr] = {t:'n', f:'IFERROR(AVERAGE('+kol(cP0)+rr+':'+kol(cP0+nP-1)+rr+'),"")', v: v === null ? '' : v, z:'0.0'};
+        if(v === null) ws[kol(cPavg)+rr].t = 's';
+      }
+      // format angka 1 desimal untuk PAS
+      const cellPas = ws[kol(cPAS)+rr]; if(cellPas && cellPas.t === 'n') cellPas.z = '0.0';
+    });
+
+    // gabung sel header
+    const merges = [
+      {s:{r:R_GRP,c:0}, e:{r:R_TGL,c:0}},
+      {s:{r:R_GRP,c:1}, e:{r:R_TGL,c:1}},
+      {s:{r:R_GRP,c:cT0}, e:{r:R_GRP,c:Math.max(cT0, cTavg > -1 ? cTavg : cT0)}},
+      {s:{r:R_GRP,c:cP0}, e:{r:R_GRP,c:Math.max(cP0, cPavg > -1 ? cPavg : cP0)}},
+      {s:{r:R_GRP,c:cPAS}, e:{r:R_TGL,c:cPAS}}
+    ];
+    if(nT) merges.push({s:{r:R_NAMA,c:cTavg}, e:{r:R_TGL,c:cTavg}});
+    if(nP) merges.push({s:{r:R_NAMA,c:cPavg}, e:{r:R_TGL,c:cPavg}});
+    ws['!merges'] = merges.filter(m => m.s.r !== m.e.r || m.s.c !== m.e.c); // buang merge 1 sel
+
+    // lebar kolom
+    const cols = [{wch:5},{wch:34}];
+    for(let c = 2; c < totalKol; c++) cols.push({wch:11});
+    ws['!cols'] = cols;
+
+    // nama sheet: maks 31 karakter, tanpa karakter terlarang, unik
+    let nama = String(k.nama).replace(/[\\\/\?\*\[\]:]/g, '-').trim().slice(0, 31) || 'Kelas';
+    let unik = nama, n = 2;
+    while(dipakai.has(unik.toLowerCase())){ const suf = ' ('+(n++)+')'; unik = nama.slice(0, 31 - suf.length) + suf; }
+    dipakai.add(unik.toLowerCase());
+    XLSX.utils.book_append_sheet(wb, ws, unik);
+    jumlahSheet++;
+  });
+
+  if(!jumlahSheet){ showToast('Belum ada nilai untuk mata pelajaran ini di kelas mana pun.', 'err'); return; }
+  const aman = t => String(t).replace(/[\\\/:*?"<>|]/g, '-').replace(/\s+/g, '_');
+  XLSX.writeFile(wb, 'Nilai_Lengkap_' + aman(mapelNama(mapelId)) + '.xlsx');
+  showToast('Excel dibuat: ' + jumlahSheet + ' kelas (sheet).', 'ok');
 }
 function cetakRekapNilai(){
   const kelasId = document.getElementById('rekap-kelas').value;
